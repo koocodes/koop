@@ -1,0 +1,32 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8080,
+  "approval_timeout_sec": 300,
+  "slack_webhook_env": "KOOP_SLACK_WEBHOOK",
+  "admin_token_env": "KOOP_ADMIN_TOKEN",
+  "slack_signing_secret_env": "KOOP_SLACK_SIGNING_SECRET",
+  "audit_log": "~/.koop/hubspot-audit.jsonl",
+  "breaker": {
+    "window_sec": 60,
+    "max_duplicates": 5,
+    "max_requests": 120
+  },
+  "services": [
+    {
+      "name": "hubspot",
+      "upstream": "https://api.hubapi.com",
+      "auth": {
+        "type": "oauth2_refresh",
+        "token_url": "https://api.hubapi.com/oauth/v1/token",
+        "client_id_env": "HUBSPOT_CLIENT_ID",
+        "client_secret_env": "HUBSPOT_CLIENT_SECRET",
+        "refresh_token_env": "HUBSPOT_REFRESH_TOKEN",
+        "state_file": "~/.koop/hubspot-oauth.json"
+      },
+      "rules": [
+        { "method": "GET", "path": "/crm/v3/*", "action": "allow" },
+        { "method": "PATCH", "path": "/crm/v3/objects/deals/*", "action": "approve" }
+      ]
+    }
+  ]
+}

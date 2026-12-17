@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run test suite
+        run: zig build test --summary all
+
+      - name: Cross-compile release binaries
+        run: |
+          mkdir -p release-assets
+          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          for target in x86_64-linux-musl aarch64-linux-musl aarch64-macos x86_64-macos; do
+            zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true -p "dist/$target"
+            tar -C "dist/$target/bin" -czf "release-assets/koop-${TAG}-${target}.tar.gz" koop
+          done
+          (cd release-assets && sha256sum *.tar.gz > checksums.txt)
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.tar.gz
+            release-assets/checksums.txt

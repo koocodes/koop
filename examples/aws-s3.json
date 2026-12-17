@@ -1,0 +1,31 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8080,
+  "approval_timeout_sec": 300,
+  "slack_webhook_env": "KOOP_SLACK_WEBHOOK",
+  "admin_token_env": "KOOP_ADMIN_TOKEN",
+  "audit_log": "~/.koop/aws-s3-audit.jsonl",
+  "breaker": {
+    "window_sec": 60,
+    "max_duplicates": 5,
+    "max_requests": 120
+  },
+  "services": [
+    {
+      "name": "aws_s3",
+      "upstream": "https://s3.us-east-1.amazonaws.com",
+      "auth": {
+        "type": "aws_sigv4",
+        "region": "us-east-1",
+        "service": "s3",
+        "access_key_env": "REAL_AWS_ACCESS_KEY_ID",
+        "secret_key_env": "REAL_AWS_SECRET_ACCESS_KEY"
+      },
+      "rules": [
+        { "method": "GET", "path": "/*", "action": "allow" },
+        { "method": "PUT", "path": "/*", "action": "approve" },
+        { "method": "DELETE", "path": "/*", "action": "deny" }
+      ]
+    }
+  ]
+}
