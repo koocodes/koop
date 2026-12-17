@@ -1,3 +1,5 @@
+![koop — Zero-dependency HTTP egress proxy in Zig for AI agents](assets/social-preview.png)
+
 # koop
 
 **Give your agents real API access without giving them real API keys.**
