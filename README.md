@@ -4,6 +4,8 @@
 
 **Give your agents real API access without giving them real API keys.**
 
+https://github.com/user-attachments/assets/5dac96fd-1af0-47d3-adff-112795da4eb8
+
 `koop` is a single-binary, zero-dependency HTTP egress proxy written in Zig for unattended workflow agents. It sits between your agent and external APIs (Stripe, HubSpot, Slack, Gmail, AWS), injecting real credentials on the wire, blocking disallowed actions, tripping runaway loops, and pausing risky writes for human approval in Slack—with zero changes to your agent framework.
 
 ---
