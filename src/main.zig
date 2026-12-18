@@ -325,7 +325,7 @@ fn handleConnection(
         stream.close(io);
     }
 
-    configureSocket(stream.socket.handle, config);
+    configureSocket(stream.socket.handle);
 
     servePlainConnection(io, stream, slot, proxy, config) catch |err| {
         logConnectionError(err);
@@ -339,8 +339,8 @@ fn servePlainConnection(
     proxy: *Proxy,
     config: ServerConfig,
 ) !void {
-    var tcp_reader = stream.reader(io, &slot.in_buf);
-    var tcp_writer = stream.writer(io, &slot.out_buf);
+    var tcp_reader = TimedStreamReader.init(stream, io, &slot.in_buf, timeoutFromSeconds(config.read_timeout_sec));
+    var tcp_writer = TimedStreamWriter.init(stream, io, &slot.out_buf, timeoutFromSeconds(config.write_timeout_sec));
 
     var http_server = http.Server.init(&tcp_reader.interface, &tcp_writer.interface);
     var req_count: usize = 0;
@@ -348,24 +348,143 @@ fn servePlainConnection(
     while (req_count < config.max_requests_per_connection) : (req_count += 1) {
         var request = http_server.receiveHead() catch |err| switch (err) {
             error.HttpConnectionClosing => return,
+            error.ReadFailed => return tcp_reader.err orelse error.ReadFailed,
             else => return err,
         };
 
         const requested = ConnectionDisposition.fromBool(
             request.head.keep_alive and (req_count + 1 < config.max_requests_per_connection),
         );
-        const actual = try proxy.handleRequest(&request, requested);
+        const actual = proxy.handleRequest(&request, requested) catch |err| switch (err) {
+            error.ReadFailed => return tcp_reader.err orelse error.ReadFailed,
+            error.WriteFailed => return tcp_writer.err orelse error.WriteFailed,
+            else => return err,
+        };
         if (actual == .close) return;
     }
 }
 
-fn configureSocket(fd: posix.socket_t, config: ServerConfig) void {
-    const rcv_tv: posix.timeval = .{ .sec = @intCast(config.read_timeout_sec), .usec = 0 };
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+fn timeoutFromSeconds(sec: u32) Io.Timeout {
+    if (sec == 0) return .none;
+    return .{ .duration = .{
+        .raw = .fromSeconds(@as(i64, sec)),
+        .clock = .awake,
+    } };
+}
 
-    const snd_tv: posix.timeval = .{ .sec = @intCast(config.write_timeout_sec), .usec = 0 };
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+/// Stream reader enforcing per-read `Io.operateTimeout` (`poll`) instead of `SO_RCVTIMEO`,
+/// because Zig 0.17.1's `Threaded.netReadPosix` panics on `EAGAIN`.
+const TimedStreamReader = struct {
+    io: Io,
+    interface: Io.Reader,
+    stream: Io.net.Stream,
+    timeout: Io.Timeout,
+    err: ?Error = null,
 
+    pub const Error = Io.Operation.NetRead.Error || Io.OperateTimeoutError;
+
+    pub fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) TimedStreamReader {
+        return .{
+            .io = io,
+            .stream = stream,
+            .timeout = timeout,
+            .interface = .{
+                .vtable = &.{
+                    .stream = streamImpl,
+                    .readVec = readVec,
+                },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const r: *TimedStreamReader = @alignCast(@fieldParentPtr("interface", io_r));
+        var iovecs_buffer: [8][]u8 = undefined;
+        const dest_n, const data_size = try io_r.writableVector(&iovecs_buffer, data);
+        const dest = iovecs_buffer[0..dest_n];
+        std.debug.assert(dest[0].len > 0);
+
+        const op_res = r.io.operateTimeout(.{ .net_read = .{
+            .socket_handle = r.stream.socket.handle,
+            .data = dest,
+            .control = &.{},
+        } }, r.timeout) catch |err| {
+            r.err = err;
+            return error.ReadFailed;
+        };
+        const result = op_res.net_read catch |err| {
+            r.err = err;
+            return error.ReadFailed;
+        };
+        if (result.data_len == 0) {
+            return error.EndOfStream;
+        }
+        if (result.data_len > data_size) {
+            r.interface.end += result.data_len - data_size;
+            return data_size;
+        }
+        return result.data_len;
+    }
+};
+
+/// Stream writer enforcing per-write `Io.operateTimeout` (`poll`) instead of `SO_SNDTIMEO`,
+/// because Zig 0.17.1's `Threaded.netWritePosix` panics on `EAGAIN`.
+const TimedStreamWriter = struct {
+    io: Io,
+    interface: Io.Writer,
+    stream: Io.net.Stream,
+    timeout: Io.Timeout,
+    err: ?Error = null,
+
+    pub const Error = Io.Operation.NetWrite.Error || Io.OperateTimeoutError;
+
+    pub fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout: Io.Timeout) TimedStreamWriter {
+        return .{
+            .io = io,
+            .stream = stream,
+            .timeout = timeout,
+            .interface = .{
+                .vtable = &.{
+                    .drain = drain,
+                },
+                .buffer = buffer,
+            },
+        };
+    }
+
+    fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const w: *TimedStreamWriter = @alignCast(@fieldParentPtr("interface", io_w));
+        const buffered = io_w.buffered();
+        const op_res = w.io.operateTimeout(.{ .net_write = .{
+            .socket_handle = w.stream.socket.handle,
+            .header = buffered,
+            .data = data,
+            .splat = splat,
+            .control = &.{},
+        } }, w.timeout) catch |err| {
+            w.err = err;
+            return error.WriteFailed;
+        };
+        const n = op_res.net_write catch |err| {
+            w.err = err;
+            return error.WriteFailed;
+        };
+        return io_w.consume(n);
+    }
+};
+
+fn configureSocket(fd: posix.socket_t) void {
     const nodelay: c_int = 1;
     posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&nodelay)) catch {};
 }
@@ -375,6 +494,9 @@ fn logConnectionError(err: anyerror) void {
         error.EndOfStream,
         error.ConnectionResetByPeer,
         error.BrokenPipe,
+        error.Timeout,
+        error.Canceled,
+        error.SocketUnconnected,
         => {},
         else => std.log.err("connection error: {}", .{err}),
     }
@@ -548,5 +670,79 @@ fn fuzzResolveRoute(proxy: *const Proxy, smith: *std.testing.Smith) !void {
             try std.testing.expect(route.query.len == 0 or route.query[0] == '?');
             try std.testing.expect(std.mem.findScalar(u8, route.query, '#') == null);
         },
+    }
+}
+
+test "TimedStreamReader and TimedStreamWriter handle idle keep-alive timeout without EAGAIN panic" {
+    const io = std.testing.io;
+
+    const listen_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var tcp_server = try listen_addr.listen(io, .{
+        .mode = .stream,
+        .reuse_address = true,
+    });
+    defer tcp_server.deinit(io);
+
+    const bound_addr = tcp_server.socket.address;
+    const timeout: Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(50),
+        .clock = .awake,
+    } };
+
+    // 1. Idle first-read timeout must return error.Timeout via tcp_reader.err without EAGAIN panic.
+    {
+        const idle_client = try bound_addr.connect(io, .{ .mode = .stream });
+        defer idle_client.close(io);
+
+        const srv_stream = try tcp_server.accept(io);
+        defer srv_stream.close(io);
+        configureSocket(srv_stream.socket.handle);
+
+        var in_buf: [http_buffer_size]u8 = undefined;
+        var out_buf: [http_buffer_size]u8 = undefined;
+        var tcp_reader = TimedStreamReader.init(srv_stream, io, &in_buf, timeout);
+        var tcp_writer = TimedStreamWriter.init(srv_stream, io, &out_buf, timeout);
+        var http_server = http.Server.init(&tcp_reader.interface, &tcp_writer.interface);
+
+        try std.testing.expectError(error.ReadFailed, http_server.receiveHead());
+        try std.testing.expectEqual(@as(?TimedStreamReader.Error, error.Timeout), tcp_reader.err);
+        logConnectionError(tcp_reader.err.?);
+    }
+
+    // 2. Request/response followed by idle keep-alive timeout on the next receiveHead().
+    {
+        const ka_client = try bound_addr.connect(io, .{ .mode = .stream });
+        defer ka_client.close(io);
+
+        const srv_stream = try tcp_server.accept(io);
+        defer srv_stream.close(io);
+        configureSocket(srv_stream.socket.handle);
+
+        var cli_out_buf: [1024]u8 = undefined;
+        var cli_in_buf: [1024]u8 = undefined;
+        var cli_writer = ka_client.writer(io, &cli_out_buf);
+        var cli_reader = ka_client.reader(io, &cli_in_buf);
+
+        try cli_writer.interface.writeAll("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        try cli_writer.interface.flush();
+
+        var in_buf: [http_buffer_size]u8 = undefined;
+        var out_buf: [http_buffer_size]u8 = undefined;
+        var tcp_reader = TimedStreamReader.init(srv_stream, io, &in_buf, timeout);
+        var tcp_writer = TimedStreamWriter.init(srv_stream, io, &out_buf, timeout);
+        var http_server = http.Server.init(&tcp_reader.interface, &tcp_writer.interface);
+
+        var req = try http_server.receiveHead();
+        try std.testing.expectEqual(http.Method.GET, req.head.method);
+        try std.testing.expectEqualStrings("/healthz", req.head.target);
+        try req.respond("ok", .{ .keep_alive = true });
+
+        const status_line = try cli_reader.interface.takeDelimiterInclusive('\n');
+        try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\n", status_line);
+
+        // Keep client open with no 2nd request and wait for keep-alive read timeout.
+        try std.testing.expectError(error.ReadFailed, http_server.receiveHead());
+        try std.testing.expectEqual(@as(?TimedStreamReader.Error, error.Timeout), tcp_reader.err);
+        logConnectionError(tcp_reader.err.?);
     }
 }

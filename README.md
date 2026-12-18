@@ -2,6 +2,8 @@
 
 # koop
 
+*v0.1.0 is an experimental, AI-built prototype meant for local testing—not yet human-audited for live production keys*
+
 **Give your agents real API access without giving them real API keys.**
 
 https://github.com/user-attachments/assets/5dac96fd-1af0-47d3-adff-112795da4eb8

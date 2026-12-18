@@ -73,13 +73,17 @@ pub const AuditLogger = struct {
         const path = try expandPath(allocator, env_map, raw_path);
         defer allocator.free(path);
 
-        if (std.fs.path.dirname(path)) |parent| {
-            if (parent.len > 0 and !std.mem.eql(u8, parent, "/")) {
-                try Io.Dir.cwd().createDirPath(io, parent);
-            }
-        }
-
-        const file = try openAppendFile(io, path);
+        const file = openAppendFile(io, path) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                if (std.fs.path.dirname(path)) |parent| {
+                    if (parent.len > 0 and !std.mem.eql(u8, parent, "/")) {
+                        try Io.Dir.cwd().createDirPath(io, parent);
+                    }
+                }
+                break :blk try openAppendFile(io, path);
+            },
+            else => return err,
+        };
         return .{ .target = .{ .file = file } };
     }
 
@@ -273,4 +277,86 @@ test "AuditLogger opens with 0600, appends across reopens, and serializes concur
         line_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 17), line_count);
+}
+
+test "AuditLogger opens through symlinked parent directory and nested subdirs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "real_dir", .default_dir);
+    try tmp.dir.symLink(io, "real_dir", "link_dir", .{ .is_directory = true });
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    // Direct file under a symlinked parent directory (models macOS /tmp -> /private/tmp).
+    const direct_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/link_dir/audit.jsonl", .{tmp.sub_path});
+    defer gpa.free(direct_path);
+
+    {
+        var logger = try AuditLogger.initFromConfig(gpa, io, &env_map, direct_path, .configured);
+        defer logger.deinit(io);
+
+        logger.log(io, .{
+            .ts_ms = 3000,
+            .service = "stripe",
+            .method = "GET",
+            .path = "/v1/charges",
+            .outcome = @tagName(Outcome.allow),
+            .status = 200,
+            .latency_ms = 3,
+            .body_bytes = 0,
+        });
+
+        const st = try logger.target.file.stat(io);
+        try std.testing.expectEqual(@as(u32, 0o600), st.permissions.toMode() & 0o777);
+    }
+
+    const direct_real_content = try tmp.dir.readFileAlloc(io, "real_dir/audit.jsonl", gpa, .limited(64 * 1024));
+    defer gpa.free(direct_real_content);
+    const direct_trimmed = std.mem.trimEnd(u8, direct_real_content, "\n");
+    try std.testing.expect(std.mem.findScalar(u8, direct_trimmed, '\n') == null);
+
+    const direct_parsed = try std.json.parseFromSlice(AuditRecord, gpa, direct_trimmed, .{});
+    defer direct_parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 3000), direct_parsed.value.ts_ms);
+    try std.testing.expectEqualStrings("stripe", direct_parsed.value.service);
+    try std.testing.expectEqualStrings("/v1/charges", direct_parsed.value.path);
+
+    // Non-existent nested subdirectory under a symlinked directory.
+    const nested_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/link_dir/nested/deep/audit.jsonl", .{tmp.sub_path});
+    defer gpa.free(nested_path);
+
+    {
+        var logger = try AuditLogger.initFromConfig(gpa, io, &env_map, nested_path, .configured);
+        defer logger.deinit(io);
+
+        logger.log(io, .{
+            .ts_ms = 4000,
+            .service = "stripe",
+            .method = "POST",
+            .path = "/v1/refunds",
+            .outcome = @tagName(Outcome.approve_ok),
+            .status = 200,
+            .latency_ms = 15,
+            .body_bytes = 64,
+        });
+    }
+
+    const nested_real_content = try tmp.dir.readFileAlloc(io, "real_dir/nested/deep/audit.jsonl", gpa, .limited(64 * 1024));
+    defer gpa.free(nested_real_content);
+    const nested_trimmed = std.mem.trimEnd(u8, nested_real_content, "\n");
+    try std.testing.expect(std.mem.findScalar(u8, nested_trimmed, '\n') == null);
+
+    const nested_parsed = try std.json.parseFromSlice(AuditRecord, gpa, nested_trimmed, .{});
+    defer nested_parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 4000), nested_parsed.value.ts_ms);
+    try std.testing.expectEqualStrings("stripe", nested_parsed.value.service);
+    try std.testing.expectEqualStrings("/v1/refunds", nested_parsed.value.path);
+    try std.testing.expectEqualStrings("approve_ok", nested_parsed.value.outcome);
 }
