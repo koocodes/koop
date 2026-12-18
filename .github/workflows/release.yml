@@ -16,21 +16,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          version: 0.17.1
+          go-version-file: go.mod
 
       - name: Run test suite
-        run: zig build test --summary all
+        run: go test -race ./...
 
       - name: Cross-compile release binaries
         run: |
           mkdir -p release-assets
           TAG="${GITHUB_REF_NAME:-v0.1.0}"
-          for target in x86_64-linux-musl aarch64-linux-musl aarch64-macos x86_64-macos; do
-            zig build -Dtarget="$target" -Doptimize=ReleaseSafe -Dstrip=true -p "dist/$target"
-            tar -C "dist/$target/bin" -czf "release-assets/koop-${TAG}-${target}.tar.gz" koop
+          VERSION="${TAG#v}"
+          for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            OUT_NAME="${GOOS}-${GOARCH}"
+            mkdir -p "dist/${OUT_NAME}"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "dist/${OUT_NAME}/koop" ./cmd/koop
+            tar -C "dist/${OUT_NAME}" -czf "release-assets/koop-${TAG}-${OUT_NAME}.tar.gz" koop
           done
           (cd release-assets && sha256sum *.tar.gz > checksums.txt)
 

@@ -1,5 +1,5 @@
-.zig-cache/
-zig-out/
-zig-pkg/
-*.o
+/koop
+bin/
+dist/
+release-assets/
 demo
