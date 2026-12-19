@@ -1,0 +1,27 @@
+[package]
+name = "koop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+aws-sigv4 = "1.6.6"
+axum = "0.8.9"
+globset = "0.4.20"
+hmac = "0.13.0"
+reqwest = { version = "0.13.5", features = ["rustls", "stream"] }
+secrecy = "0.10.3"
+serde = { version = "1.0.228", features = ["derive"] }
+sha2 = "0.11.1"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "signal",
+    "io-util",
+] }
+toml = "1.2.2"
